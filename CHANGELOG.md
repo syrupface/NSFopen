@@ -1,5 +1,13 @@
 # Change log
 
+## 2.5.1 (December 3, 2026)
+
+### Fixed
+- **Force of .nhf spectroscopy curves**: the deflection was read in N but labeled with the unit of the file (V), so
+  `SpecFile` converted it to force a second time and the force came out about 1e-8 too small (since 2.5.0; .nid files
+  were not affected). The deflection is now read in V where the file has it, like .nid files, so the spring constant
+  and sensitivity of `ForceSettings` apply to .nhf files too.
+
 ## 2.5.0 (November 8, 2026)
 
 Compared to **2.4.1**.

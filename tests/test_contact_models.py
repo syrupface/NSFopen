@@ -172,3 +172,16 @@ def test_jkr_closed_form_and_fit():
     assert result.modulus == pytest.approx(e, rel=1e-3)
     assert result.work_of_adhesion == pytest.approx(work, rel=1e-3)
     assert result.contact_point == pytest.approx(2e-9, abs=1e-11)
+
+
+def test_nhf_deflection_is_read_in_volt():
+    """ 2.5.1: the force of an .nhf curve. The deflection is read in V (the unit the file reports), not in N. """
+    import pathlib
+    from NSFopen.process import spectroscopy as sp
+    path = pathlib.Path(sp.__file__).parent.parent / "read" / "spec_test.nhf"
+    if not path.exists():
+        return
+    spec = sp.SpecFile(path)
+    assert spec.unit(spec.segments[0].name, "Deflection") == "V"
+    curve = sp.ForceAnalysis(spec).curve(0, fit=False)
+    assert 1e-11 < curve.values["max force"][0] < 1e-6                 # nN, not 1e-17 N

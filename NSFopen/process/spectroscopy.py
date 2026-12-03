@@ -108,6 +108,7 @@ class SpecFile:
         oriented or reordered: see ForceCurve). """
 
     _arrays = None
+    _read_units = {}                # .nhf: (segment, channel) -> unit the channel is read in
 
     def __init__(self, path):
         self.path = pathlib.Path(path)
@@ -231,9 +232,22 @@ class SpecFile:
         if spec is None:
             raise SpecError(f"{self.path.name} holds no spectroscopy curves.")
         self._spec = spec
+        self._read_units = {}
         for name in spec.segments:
             channels = spec.channels(name)
             units = {ch: self._reader.units.get(("Spec", name, ch), "") for ch in channels}
+            for ch in channels:
+                # the deflection in V where the file has it (like .nid), so that the spring constant and sensitivity
+                # set for the analysis apply; else in what the file holds. The unit reported is the unit read.
+                if ch.lower().startswith("deflection"):
+                    try:
+                        known = spec[name][ch].channel.units()
+                    except Exception:
+                        continue
+                    for unit in ("V", "m", "N"):
+                        if unit in known:
+                            self._read_units[(name, ch)] = units[ch] = unit
+                            break
             self.segments.append(Segment(name, segment_kind(name), channels, units))
         self.n_curves = int(spec.n_points)
         self.spring_constant = float(spec.spring_constant or math.nan)
@@ -284,13 +298,9 @@ class SpecFile:
         elif self.path.suffix.lower() == ".nid":
             values = np.asarray(self._reader.data["Spec"][segment][channel][n], dtype=float)
         else:
-            if channel.lower().startswith("deflection"):
-                try:
-                    values = np.asarray(self._spec.deflection(segment, n, "N"), dtype=float)
-                except Exception:
-                    values = np.asarray(self._spec[segment][channel][n], dtype=float)
-            else:
-                values = np.asarray(self._spec[segment][channel][n], dtype=float)
+            unit = self._read_units.get((segment, channel))
+            curves = self._spec[segment][channel]
+            values = np.asarray((curves.to(unit) if unit else curves)[n], dtype=float)
         if len(self._cache) > 4000:
             self._cache.clear()
         self._cache[key] = values
