@@ -25,14 +25,18 @@ import numpy as np
 from scipy import ndimage
 from scipy.signal import savgol_filter
 
-from . import contact
+from . import contact, ringing
 
 APPROACH, RETRACT, PAUSE, OTHER = "approach", "retract", "pause", "other"
 FILTERS = [("none", "None"), ("mean", "Moving average"), ("median", "Median"), ("savgol", "Savitzky-Golay")]
 BASELINES = [("none", "None"), ("offset", "Offset"), ("linear", "Offset and tilt"),
              ("sine", "Offset, tilt and interference (sine)")]
+RETRACT_BASELINES = [("own", "Its own (far end of the retract)"), ("approach", "The approach baseline")]
 X_AXES = [("z", "Piezo Z"), ("separation", "Tip-sample separation"), ("indentation", "Indentation")]
 SUFFIXES = (".nid", ".nhf")
+NMA_TYPE = "wavemode_nma"                  # measurement type of WaveMode NMA images in .nhf files
+NMA_SCANS = ("Forward", "Backward")
+NMA_Z, NMA_INTERACTION, NMA_DEFLECTION, NMA_TIME = "Z (free wave)", "Deflection (interaction)", "NMA deflection", "Time"
 
 
 class SpecError(Exception):
@@ -98,9 +102,27 @@ def nhf_measurements(path) -> list:
         return [(name, str(m.type)) for name, m in nhf.measurements.items()]
 
 
+def _has_curves(kind: str) -> bool:
+    """ True for the measurement types of .nhf files that hold force curves: spectroscopy (single curves or grids)
+        and WaveMode NMA images (one curve per pixel). """
+    return kind.startswith("spectroscopy") or kind == NMA_TYPE
+
+
 def nhf_spectroscopy_measurements(path) -> list:
-    """ Names of the spectroscopy measurements (single curves or grids) of an .nhf file. """
-    return [name for name, kind in nhf_measurements(path) if kind.startswith("spectroscopy")]
+    """ Names of the measurements of an .nhf file that hold force curves: spectroscopy (single curves or grids) and
+        WaveMode NMA images. """
+    return [name for name, kind in nhf_measurements(path) if _has_curves(kind)]
+
+
+def is_nma_file(path) -> bool:
+    """ True for an .nhf file with a WaveMode NMA image (an image with a force curve per pixel). """
+    path = pathlib.Path(path)
+    if path.suffix.lower() != ".nhf":
+        return False
+    try:
+        return any(kind == NMA_TYPE for _, kind in nhf_measurements(path))
+    except (OSError, ValueError, KeyError):
+        return False
 
 
 class SpecFile:
@@ -108,8 +130,13 @@ class SpecFile:
         oriented or reordered: see ForceCurve). """
 
     _arrays = None
+    snake = True                    # grid order: every other line backward (spectroscopy grids), or line by line
+    orientation = None              # +1 / -1 if the file says which way x points (else found from the first curve)
+    nma = None                      # WaveMode NMA: the reader's WaveModeNMA (curves cut from the wave periods)
+    nma_scan = ""                   # 'Forward' or 'Backward' scan of an NMA image
+    period = math.nan               # s: curves of a periodic ramp (WaveMode NMA) repeat after it, else NaN
 
-    def __init__(self, path):
+    def __init__(self, path, scan: str = "Forward"):
         self.path = pathlib.Path(path)
         self.segments: list = []
         self.n_curves = 0
@@ -136,13 +163,13 @@ class SpecFile:
                 measurements = nhf_measurements(self.path)
             except Exception as e:
                 raise SpecError(f"Could not read {self.path.name}: {e}")
-            spectroscopy = [name for name, kind in measurements if kind.startswith("spectroscopy")]
+            spectroscopy = [name for name, kind in measurements if _has_curves(kind)]
             if not spectroscopy:
                 kinds = ", ".join(f"{name} ({kind or 'no type'})" for name, kind in measurements) or "none"
                 raise SpecError(f"{self.path.name} holds no spectroscopy measurement (measurements: {kinds}).")
             options["measurement"] = spectroscopy[0]
             if len(spectroscopy) > 1:
-                self.notes.append(f"{len(spectroscopy)} spectroscopy measurements: '{spectroscopy[0]}' is shown.")
+                self.notes.append(f"{len(spectroscopy)} measurements with curves: '{spectroscopy[0]}' is shown.")
         try:
             with contextlib.redirect_stdout(io.StringIO()), warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
@@ -154,6 +181,8 @@ class SpecFile:
             raise SpecError(f"Could not read {self.path.name}.")
         if suffix == ".nid":
             self._load_nid()
+        elif getattr(self._reader, "nma", None) is not None:
+            self._load_nma(scan)
         else:
             self._load_nhf()
         if not self.segments or self.n_curves == 0:
@@ -239,6 +268,11 @@ class SpecFile:
         self.spring_constant = float(spec.spring_constant or math.nan)
         self.sensitivity = float(spec.sensitivity or math.nan)
         ny, nx = spec.shape
+        try:
+            first = spec[spec.segments[0]]
+            self.snake = next(iter(first.values()))._snake()
+        except Exception:
+            pass
         coordinates = spec.coordinates()
         if coordinates is not None:
             self.positions = np.column_stack(coordinates)[:self.n_curves]
@@ -246,12 +280,84 @@ class SpecFile:
             self.grid = (int(nx), int(ny))
             if self.positions is None:
                 size_x, size_y = spec.size
-                self.positions = _snake_positions(self.n_curves, nx, ny, (0, size_x, 0, size_y))
+                self.positions = _snake_positions(self.n_curves, nx, ny, (0, size_x, 0, size_y), self.snake)
         self.info = {"File": {"Name": self.path.name, "Read with": "NSFopen"},
                      "Probe": {"Spring constant": f"{self.spring_constant:g} N/m",
                                "Deflection sensitivity": f"{self.sensitivity:g} m/V"},
                      "Measurement": {k: str(v) for k, v in dict(self._reader.param).items()
                                      if isinstance(v, (str, int, float))}}
+
+    # -- WaveMode NMA (.nhf) --
+    def _load_nma(self, scan: str):
+        """ The pixels of a WaveMode NMA image as force curves. Each pixel holds one period of the wave: the approach
+            is the part up to the closest approach (the minimum of the free wave), the retract the rest. Z is the free
+            wave (the motion the tip would make without the sample) in m, the deflection is the interaction
+            (deflection minus free wave, without their baselines) in V, so that force = interaction x sensitivity x
+            k and the tip position (Z + interaction in m) is the NMA deflection. Line by line, no snake. """
+        nma = self._reader.nma
+        if scan not in nma.scans:
+            if scan:
+                self.notes.append(f"No {scan} scan in the file: the {nma.scans[0]} scan is shown.")
+            scan = nma.scans[0]
+        self.nma, self.nma_scan, self.snake, self.orientation = nma, scan, False, -1.0   # free wave minimum = closest
+        self._nma_block = (0, 0, None)
+        z, turn = nma.z_wave()
+        self._nma_turn = int(turn)
+        self._nma_z = z
+        self._nma_time = np.arange(nma.samples) / nma.sampling_rate if nma.sampling_rate > 0 else np.arange(nma.samples) * 1.0
+        if nma.sampling_rate > 0:
+            self.period = nma.samples / nma.sampling_rate          # the curves repeat: one wave period
+        channels = [NMA_Z, NMA_INTERACTION, NMA_DEFLECTION, NMA_TIME]
+        units = {NMA_Z: "m", NMA_INTERACTION: "V", NMA_DEFLECTION: "V", NMA_TIME: "s" if nma.sampling_rate > 0 else ""}
+        self.segments = [Segment("Approach", APPROACH, channels, units), Segment("Retract", RETRACT, channels, units)]
+        self.n_curves = int(nma.n_points)
+        self.spring_constant = float(nma.spring_constant or math.nan)
+        self.sensitivity = float(nma.sensitivity or math.nan)
+        self.modulated = "Z-Axis"
+        ny, nx = nma.shape
+        size_x, size_y = nma.size
+        self.grid = (int(nx), int(ny))
+        dx, dy = size_x / max(nx, 1), size_y / max(ny, 1)
+        x0, x1 = 0.5 * dx, size_x - 0.5 * dx                     # pixel centers, as the image of the same file
+        y0, y1 = (0.5 * dy, size_y - 0.5 * dy) if nma.measurement.scan_up else (size_y - 0.5 * dy, 0.5 * dy)
+        self.positions = _snake_positions(self.n_curves, nx, ny, (x0, x1, y0, y1), snake=False)
+        a = nma.measurement.attrs
+        self.info = {"File": {"Name": self.path.name, "Read with": "NSFopen", "Measurement": "WaveMode NMA"},
+                     "Probe": {"Spring constant": f"{self.spring_constant:g} N/m",
+                               "Deflection sensitivity": f"{self.sensitivity:g} m/V"},
+                     "WaveMode NMA": {"Scan": scan, "Scans in the file": ", ".join(nma.scans),
+                                      "Wave frequency": f"{nma.frequency:g} Hz",
+                                      "Samples per period": str(nma.samples),
+                                      "Sampling rate": f"{nma.sampling_rate:g} Hz",
+                                      "Closest approach at sample": str(self._nma_turn),
+                                      "Free wave amplitude": f"{np.ptp(z) / 2 * 1e9:.4g} nm",
+                                      "Time shift": f"{nma.time_shift:g} s",
+                                      "Amplitude correction": f"{nma.amplitude_correction:g}"},
+                     "Measurement": {k: str(v) for k, v in a.items() if isinstance(v, (str, int, float))}}
+
+    NMA_BLOCK = 1024                # pixels read at once: curves are read in order, one file access per block
+
+    def _nma_rows(self, n: int) -> tuple:
+        """ (interaction, NMA deflection) in V of the block of pixels that holds pixel n, and the first pixel. """
+        first, stop, arrays = self._nma_block
+        if arrays is None or not first <= n < stop:
+            first = (n // self.NMA_BLOCK) * self.NMA_BLOCK
+            stop = min(first + self.NMA_BLOCK, self.n_curves)
+            arrays = (self.nma.interaction(first, stop, self.nma_scan), self.nma.deflection(first, stop, self.nma_scan))
+            self._nma_block = (first, stop, arrays)
+        return arrays, first
+
+    def _nma_data(self, segment: str, channel: str, n: int) -> np.ndarray:
+        part = slice(None, self._nma_turn) if self.segment(segment).kind == APPROACH else slice(self._nma_turn, None)
+        if channel == NMA_Z:
+            return np.array(self._nma_z[part], dtype=float)
+        if channel == NMA_TIME:
+            return np.array(self._nma_time[part], dtype=float)
+        (interaction, deflection), first = self._nma_rows(n)
+        rows = {NMA_INTERACTION: interaction, NMA_DEFLECTION: deflection}
+        if channel not in rows:
+            raise SpecError(f"No channel '{channel}'.")
+        return np.asarray(rows[channel][n - first][part], dtype=float)
 
     # -- access --
     def segment(self, name: str) -> Segment:
@@ -259,6 +365,14 @@ class SpecFile:
             if segment.name == name:
                 return segment
         raise SpecError(f"No segment '{name}'.")
+
+    def cell(self, n: int) -> tuple:
+        """ (row, col) of curve n in the grid (row 0 = first line). """
+        return grid_cell(n, self.grid[0], self.snake)
+
+    def index(self, row: int, col: int) -> int:
+        """ Curve number of a grid position. """
+        return grid_index(row, col, self.grid[0], self.snake)
 
     def segments_of(self, kind: str) -> list:
         return [s for s in self.segments if s.kind == kind]
@@ -281,6 +395,8 @@ class SpecFile:
             values = start + np.linspace(0.0, span, length)
         elif getattr(self, "_arrays", None) is not None:
             values = np.asarray(self._arrays[segment][channel][n], dtype=float)
+        elif self.nma is not None:
+            values = self._nma_data(segment, channel, n)
         elif self.path.suffix.lower() == ".nid":
             values = np.asarray(self._reader.data["Spec"][segment][channel][n], dtype=float)
         else:
@@ -309,7 +425,8 @@ class SpecFile:
         voltage = next((n for n in names if n != current and ("volt" in n.lower() or "bias" in n.lower())), None)
         if current and ("volt" in self.modulated.lower() or voltage):
             return (voltage or (RAMP if RAMP in names else names[0])), current, "iv"
-        z = next((lower[n] for n in ("z-axis sensor", "z-axissensor", "position z", "z-axis", "z") if n in lower), None)
+        z = next((lower[n] for n in ("z-axis sensor", "z-axissensor", "position z", "z-axis", "z", NMA_Z.lower())
+                  if n in lower), None)
         deflection = next((n for n in names if n.lower().startswith("deflection")), None)
         if deflection:
             return (z or (RAMP if RAMP in names else names[0])), deflection, "force"
@@ -326,7 +443,7 @@ class SpecFile:
             of the file. """
         sub = SpecFile.__new__(SpecFile)
         for name, value in self.__dict__.items():
-            if name not in ("_reader", "_spec", "_cache", "_arrays"):
+            if name not in ("_reader", "_spec", "_cache", "_arrays", "nma", "_nma_block"):
                 sub.__dict__[name] = value
         sub._reader, sub._cache = None, {}
         arrays = {}
@@ -343,34 +460,36 @@ class SpecFile:
 RAMP = "Ramp (from the settings)"          # x channel built from the ramp of the file when it is not stored
 
 
-def _snake_positions(n: int, nx: int, ny: int, extent: tuple) -> np.ndarray:
-    """ Positions of the curves of a grid measured line by line, every other line backward (row 0 = first line). """
+def _snake_positions(n: int, nx: int, ny: int, extent: tuple, snake: bool = True) -> np.ndarray:
+    """ Positions of the curves of a grid measured line by line, every other line backward (row 0 = first line);
+        snake=False: every line in the same direction (images, e.g. WaveMode NMA). """
     x0, x1, y0, y1 = extent
     xs = np.linspace(x0, x1, nx) if nx > 1 else np.array([0.5 * (x0 + x1)])
     ys = np.linspace(y0, y1, ny) if ny > 1 else np.array([0.5 * (y0 + y1)])
     index = np.arange(n)
     row, col = index // nx, index % nx
-    col = np.where(row % 2 == 1, nx - 1 - col, col)
+    if snake:
+        col = np.where(row % 2 == 1, nx - 1 - col, col)
     row = np.minimum(row, ny - 1)
     return np.column_stack([xs[col], ys[row]])
 
 
-def grid_cell(n: int, nx: int) -> tuple:
-    """ (row, col) of curve n of a snake grid. """
+def grid_cell(n: int, nx: int, snake: bool = True) -> tuple:
+    """ (row, col) of curve n of a grid: a snake grid (every other line backward), or line by line (snake=False). """
     row, col = divmod(int(n), nx)
-    return row, (nx - 1 - col if row % 2 else col)
+    return row, (nx - 1 - col if snake and row % 2 else col)
 
 
-def grid_index(row: int, col: int, nx: int) -> int:
-    return row * nx + (nx - 1 - col if row % 2 else col)
+def grid_index(row: int, col: int, nx: int, snake: bool = True) -> int:
+    return row * nx + (nx - 1 - col if snake and row % 2 else col)
 
 
-def to_map(values, n: int, grid: tuple) -> np.ndarray:
+def to_map(values, n: int, grid: tuple, snake: bool = True) -> np.ndarray:
     """ Values in curve order -> (ny, nx) map, row 0 = first line (y0); missing curves NaN. """
     nx, ny = grid
     out = np.full((ny, nx), np.nan)
     for i, value in enumerate(values[:n]):
-        row, col = grid_cell(i, nx)
+        row, col = grid_cell(i, nx, snake)
         if row < ny:
             out[row, col] = value
     return out
@@ -395,7 +514,7 @@ def subset(spec: "SpecFile", step: int = 1, region: Optional[tuple] = None) -> l
     out = []
     for row in range(max(r0, 0), min(r1, ny - 1) + 1, step):
         for col in range(max(c0, 0), min(c1, nx - 1) + 1, step):
-            n = grid_index(row, col, nx)
+            n = grid_index(row, col, nx, spec.snake)
             if n < spec.n_curves:
                 out.append(n)
     return sorted(out)
@@ -423,16 +542,17 @@ class MapView:
     cols: np.ndarray                  # grid columns shown, increasing
     nx: int                           # columns of the whole grid
     positions: np.ndarray             # positions of all curves
+    snake: bool = True                # every other line measured backward (see grid_cell)
 
     @property
     def grid(self) -> tuple:
         return len(self.cols), len(self.rows)
 
     def index(self, r: int, c: int) -> int:
-        return grid_index(int(self.rows[r]), int(self.cols[c]), self.nx)
+        return grid_index(int(self.rows[r]), int(self.cols[c]), self.nx, self.snake)
 
     def cell(self, n: int) -> Optional[tuple]:
-        row, col = grid_cell(n, self.nx)
+        row, col = grid_cell(n, self.nx, self.snake)
         r, c = np.searchsorted(self.rows, row), np.searchsorted(self.cols, col)
         if r < len(self.rows) and c < len(self.cols) and self.rows[r] == row and self.cols[c] == col:
             return int(r), int(c)
@@ -461,12 +581,12 @@ class MapView:
 def map_view(spec: "SpecFile", indices) -> Optional[MapView]:
     if spec.grid is None or spec.positions is None:
         return None
-    cells = [grid_cell(n, spec.grid[0]) for n in indices]
+    cells = [spec.cell(n) for n in indices]
     if not cells:
         return None
     rows = np.unique([r for r, _ in cells])
     cols = np.unique([c for _, c in cells])
-    return MapView(rows, cols, spec.grid[0], spec.positions)
+    return MapView(rows, cols, spec.grid[0], spec.positions, spec.snake)
 
 
 # ---- processing ----
@@ -560,6 +680,10 @@ class ForceSettings:
     baseline: str = "linear"
     baseline_from: float = 0.0              # % of the approach range, from the far end
     baseline_to: float = 40.0
+    retract_baseline: str = "own"           # own: fitted on the retract too; approach: the approach baseline is used
+    ringing: bool = False                   # Ringing Mode values from the free ringing after the pull-off
+    ringing_frequency: float = 0.0          # Hz of the free ringing; 0: fitted for every curve
+    ringing_q: float = 0.0                  # its quality factor; 0: fitted for every curve
     model: str = "hertz"
     shape: str = "sphere"
     radius: float = 10e-9
@@ -595,6 +719,7 @@ class SegmentData:
     raw: np.ndarray                # N, filtered, before the baseline
     baseline: Baseline
     delta: np.ndarray              # x - F/k, m
+    t: Optional[np.ndarray] = None  # time, s (if the file has it for the segment)
 
 
 @dataclasses.dataclass
@@ -609,6 +734,8 @@ class ForceCurve:
     fit: Optional[contact.FitResult] = None
     fit_segment: str = ""
     error: str = ""
+    ringing_error: str = ""
+    ringing: Optional[dict] = None             # Ringing Mode: the points and the fitted ringing (ringing.analyze)
 
 
 def _to_force(y: np.ndarray, unit: str, k: float, sensitivity: float) -> np.ndarray:
@@ -667,7 +794,8 @@ class ForceAnalysis:
         retract = self.spec.segments_of(RETRACT)
         return (approach[0].name if approach else None), (retract[0].name if retract else None)
 
-    def _segment(self, name: str, n: int, sign: float, far_first: bool, k: float, period=None) -> SegmentData:
+    def _segment(self, name: str, n: int, sign: float, far_first: bool, k: float, period=None,
+                 baseline: Optional[Baseline] = None) -> SegmentData:
         s = self.settings
         x_channel, y_channel = self.channels()
         x = spec_x = self.spec.data(name, x_channel, n) * sign
@@ -675,19 +803,31 @@ class ForceAnalysis:
         m = min(spec_x.size, y.size)
         x, y = x[:m], y[:m]
         force = _to_force(y, self.spec.unit(name, y_channel), k, self.sensitivity)
+        t = self._time(name, n, m)
         if m >= 2 and (x[0] > x[-1]) == far_first:              # time order: approach far -> near, retract near -> far
             x, force = x[::-1], force[::-1]
+            t = t[::-1] if t is not None else None
         good = np.isfinite(x) & np.isfinite(force)
         x, force = x[good], force[good]
+        t = t[good] if t is not None else None
         raw = smooth(force, s.filter, s.window)
         if x.size < 4:
             raise SpecError("The curve has too few points.")
         x_far, x_near = float(x.min()), float(x.max())
         span = x_near - x_far
-        region = (x_far + span * s.baseline_from / 100.0, x_far + span * s.baseline_to / 100.0)
-        baseline = fit_baseline(x, raw, s.baseline, region, period)
+        if baseline is None:
+            region = (x_far + span * s.baseline_from / 100.0, x_far + span * s.baseline_to / 100.0)
+            baseline = fit_baseline(x, raw, s.baseline, region, period)
         corrected = raw - baseline(x)
-        return SegmentData(x, corrected, raw, baseline, x - corrected / k)
+        return SegmentData(x, corrected, raw, baseline, x - corrected / k, t)
+
+    def _time(self, name: str, n: int, m: int) -> Optional[np.ndarray]:
+        """ The time of the first m points of segment name of curve n, if the file has a time channel (else None). """
+        channel = next((c for c in self.spec.segment(name).channels if c.lower() in ("time", "t")), None)
+        if channel is None:
+            return None
+        t = np.asarray(self.spec.data(name, channel, n), float)
+        return t[:m] if t.size >= m else None
 
     def curve(self, n: int, fit: bool = True) -> ForceCurve:
         """ The processed curve n (0-based) with its measurements and, if fit, the model fit. """
@@ -699,22 +839,49 @@ class ForceAnalysis:
             raise SpecError("The file has no approach or retract segment.")
         x_channel, y_channel = self.channels()
         if self._sign is None:
-            self._sign = _orientation(self.spec, self.settings, approach_name or retract_name, x_channel, y_channel)
+            self._sign = self.spec.orientation if (self.spec.orientation and x_channel == self.spec.default_channels()[0]) \
+                else _orientation(self.spec, self.settings, approach_name or retract_name, x_channel, y_channel)
         approach = self._segment(approach_name, n, self._sign, True, k) if approach_name else None
         period = approach.baseline.period if (approach and self.settings.baseline == "sine") else None
         retract = None
         if retract_name:
             try:
+                shared = approach.baseline if (approach is not None and self.settings.retract_baseline == "approach") \
+                    else None
                 retract = self._segment(retract_name, n, self._sign, False, k,
-                                        period if period and math.isfinite(period) else None)
+                                        period if period and math.isfinite(period) else None, shared)
             except SpecError:
                 if approach is None:
                     raise
         curve = ForceCurve(n, approach, retract, k)
         _measure(curve)
+        if self.settings.ringing:
+            self._ringing(curve)
         if fit:
             self.fit(curve)
         return curve
+
+    def _ringing(self, curve: ForceCurve):
+        """ Ringing Mode values (see ringing.py); the reason in curve.ringing_error if there are none. """
+        r, a, s = curve.retract, curve.approach, self.settings
+        if r is None or r.t is None:
+            curve.ringing_error = "Ringing: the retract has no time channel."
+            return
+        tail_t = tail_force = None
+        period = getattr(self.spec, "period", math.nan)
+        if a is not None and a.t is not None and math.isfinite(period):
+            # a periodic ramp (WaveMode NMA): the ringing goes on at the start of the next period, in the free part
+            span = float(a.x.max() - a.x.min())
+            free = (a.x <= a.x.min() + span * s.baseline_to / 100.0) & (a.t + period > r.t[-1])
+            free &= np.cumprod(free).astype(bool)           # only the first free stretch
+            tail_t, tail_force = a.t[free] + period, a.force[free]
+        detail = {"tail_t": tail_t, "tail_force": tail_force}
+        try:
+            curve.values.update(ringing.analyze(r.t, r.x, r.force, r.delta, curve.spring_constant, tail_t,
+                                                tail_force, s.ringing_frequency, s.ringing_q, detail))
+            curve.ringing = detail
+        except (ringing.RingingError, np.linalg.LinAlgError, ValueError) as e:
+            curve.ringing_error = f"Ringing: {e}"
 
     def fit(self, curve: ForceCurve):
         s = self.settings
@@ -856,7 +1023,12 @@ def _run_parallel(analysis: "ForceAnalysis", indices: list, workers: int, progre
     size = int(min(200, max(4, math.ceil(len(indices) / (workers * 8)))))
     chunks = [indices[k:k + size] for k in range(0, len(indices), size)]
     approach, retract = analysis.segment_names()
-    channels = analysis.channels()
+    channels = list(analysis.channels())
+    if analysis.settings.ringing:                  # the time of the points, for the ringing
+        for name in (approach, retract):
+            if name:
+                channels += [c for c in analysis.spec.segment(name).channels
+                             if c.lower() in ("time", "t") and c not in channels]
     settings = dataclasses.asdict(analysis.settings)
     if analysis._sign is None and indices:
         analysis.curve(indices[0], fit=False)          # finds the orientation from the file

@@ -1,5 +1,23 @@
 # Change log
 
+## 2.6.0 (not released yet)
+
+- **WaveMode NMA images as force curves**: `SpecFile` opens the `wavemode_nma` measurement of an .nhf file, one curve
+  per pixel. Each wave period is cut at the closest approach into *Approach* and *Retract*; X is *Z (free wave)* in m,
+  Y is *Deflection (interaction)* in V (also *NMA deflection* and *Time*). `SpecFile(path, scan="Backward")` for the
+  backward lines. `is_nma_file(path)`; `nhf_spectroscopy_measurements` and `is_spectroscopy_file` include NMA images.
+  The curves are read in blocks of 1024 pixels.
+- `ForceSettings.retract_baseline`: "own" (default) or "approach" (the retract uses the approach baseline).
+- **Ringing Mode** (`NSFopen.process.ringing`, Dokukin and Sokolov 2017): `ForceSettings(ringing=True)` adds restored
+  adhesion, pull-off neck height, disconnection distance, disconnection energy loss, zero-force / adhesion /
+  disconnection height and the ringing frequency, Q, amplitude and fit R² for curves with a time channel. Frequency
+  and Q are fitted per curve or fixed (`ringing_frequency`, `ringing_q`). `curve.ringing` holds the points and the
+  fit (`ringing.ringing_model` draws it). For periodic curves (`SpecFile.period`, WaveMode NMA) the ringing at the
+  start of the next period is used too. `SegmentData.t`: the time of the points.
+- Grids measured line by line: `SpecFile.snake` (False for NMA images, from the file for .nhf grids), `spec.cell(n)`,
+  `spec.index(row, col)`; `grid_cell`, `grid_index`, `to_map` and `MapView` take `snake`.
+- `SpecFile.orientation`: a file can say which way Z points (NMA: towards the sample when the free wave falls).
+
 ## 2.5.0 (November 8, 2026)
 
 Compared to **2.4.1**.
