@@ -1270,12 +1270,14 @@ def first_dip(force: np.ndarray, scale: float) -> int:
 
 
 def rise_start(force: np.ndarray) -> int:
-    """ Index where the steep rise to the maximum starts: from where the force passes 20 % of the maximum back to
-        the low point before it. Unlike the last zero crossing it is not moved forward by a slow drift above zero
-        before the contact (periodic curves such as WaveMode NMA). """
+    """ Index where the steep rise to the maximum starts: from where the force passes 20 % of the maximum for the
+        last time before it, back to the low point before that. Unlike the last zero crossing it is not moved forward
+        by a slow drift above zero before the contact (periodic curves such as WaveMode NMA), and ringing before the
+        contact that goes above 20 % does not move it back to the start. """
     force = np.asarray(force, float)
     top = int(np.argmax(force))
-    j = int(np.argmax(force[:top + 1] >= 0.2 * force[top]))
+    below = np.nonzero(force[:top + 1] < 0.2 * force[top])[0]
+    j = int(below[-1]) + 1 if below.size else 0
     while j > 0 and force[j - 1] < force[j]:          # strictly lower: a flat baseline stops it at its last point
         j -= 1
     return j

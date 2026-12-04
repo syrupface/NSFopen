@@ -34,7 +34,8 @@
 - `ForceSettings.approach_ringing`: for periodic curves (`SpecFile.period`), the ringing of the previous period is
   fitted on the retract and taken out of the approach up to the contact (`curve.approach_ringing` holds what was
   taken out); the approach baseline is fitted afterwards. `rise_start(force)`: the start of the steep rise, the contact
-  point of curves whose x is not the scanner. Elastic fit windows have at least `MIN_FIT_POINTS` (10) points.
+  point of curves whose x is not the scanner (from the last time the force passes 20 % of the maximum before it:
+  ringing above 20 % does not move it to the start). Elastic fit windows have at least `MIN_FIT_POINTS` (10) points.
 - Grids measured line by line: `SpecFile.snake` (False for NMA images, from the file for .nhf grids), `spec.cell(n)`,
   `spec.index(row, col)`; `grid_cell`, `grid_index`, `to_map` and `MapView` take `snake`.
 - `SpecFile.orientation`: a file can say which way Z points (NMA: towards the sample when the free wave falls).

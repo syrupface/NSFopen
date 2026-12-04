@@ -127,3 +127,16 @@ def test_retract_baseline_from_the_approach():
                                                      retract_baseline="approach")).curve(0, fit=False)
     assert shared.values["adhesion (minimum retract)"][0] == pytest.approx(2e-9 * x[x <= 8e-9].max() / 8e-9, rel=1e-6)
     assert own.values["adhesion (minimum retract)"][0] < shared.values["adhesion (minimum retract)"][0]
+
+
+def test_rise_start_ignores_ringing_before_the_contact():
+    """ Ringing before the contact that goes above 20 % of the maximum (the approach ringing not taken out) does not
+        move the contact back to the start of the approach. """
+    t = np.arange(120)
+    ring = 2.5 * np.sin(2 * np.pi * t / 7.0) * np.exp(-t / 200.0)           # 25 % of the maximum
+    rise = np.clip(t - 70, 0, None) ** 1.5
+    force = np.where(t < 70, ring, rise * 10.0 / rise.max())
+    j = sp.rise_start(force)
+    assert 66 <= j <= 70                                                     # the last trough before the rise
+    flat = np.concatenate([np.zeros(50), np.linspace(0, 10, 30)])
+    assert sp.rise_start(flat) == 50                                         # a flat baseline: its last point
