@@ -147,3 +147,41 @@ def test_ringing_taken_out_of_the_next_approach():
                                atol=0.02 * F_RESTORED)                  # only the ringing was taken out
     assert clean.values["restored adhesion"][0] == pytest.approx(F_RESTORED, rel=0.05)
     assert sp.rise_start(clean.approach.force) == pytest.approx(int(20e-6 * RATE), abs=1)
+
+
+def test_snap_gradual_and_still_attached():
+    """ Release types: the tip lets go within a ringing cycle of the pull-off (snap), a neck that holds on longer
+        (gradual), or the force has not come back to zero at the end (still attached). """
+    t, x, force, delta = _retract()                                    # 1.5 us from D to E: 0.65 ringing cycles
+    snap = ringing.analyze(t, x, force, delta, K)
+    assert snap["release"][0] == 0 and snap["release time"][0] == pytest.approx(1.5e-6, abs=1 / RATE)
+    t, x, force, delta = _retract(t_e=30e-6, end=60e-6)
+    slow = ringing.analyze(t, x, force, delta, K)
+    assert slow["release"][0] == 1 and slow["release time"][0] == pytest.approx(24e-6, abs=1 / RATE)
+    assert slow["restored adhesion"][0] == pytest.approx(F_RESTORED, rel=0.03)
+    # the neck still pulls at the end of the retract: no ringing, but the residual force and neck height
+    t, x, force, delta = _retract(t_e=50e-6, end=40e-6)
+    with pytest.raises(ringing.StillAttached, match="still pulls") as info:
+        ringing.analyze(t, x, force, delta, K)
+    values = info.value.values
+    tail = int(math.ceil(0.1 * (t.size - np.argmin(force))))
+    assert values["release"][0] == 2 and values["residual force"][0] == pytest.approx(-force[-tail:].mean())
+    assert values["pull-off neck height"][0] == pytest.approx(_expected()["pull-off neck height"], rel=0.06)
+    assert "restored adhesion" not in values
+
+
+def test_release_found_in_the_next_period():
+    """ A periodic ramp: the tip lets go after the end of the retract, in the free start of the next period (the
+        tail). The search goes on there, and the disconnection uses the tail's position. """
+    t, x, force, delta = _retract(t_e=12e-6, end=40e-6)
+    cut = t < 10e-6
+    tail = ~cut
+    detail = {}
+    values = ringing.analyze(t[cut], x[cut], force[cut], delta[cut], K, t[tail], force[tail], detail=detail,
+                             tail_x=x[tail])
+    assert values["release"][0] == 1 and values["release time"][0] == pytest.approx(6e-6, abs=1 / RATE)
+    assert values["restored adhesion"][0] == pytest.approx(F_RESTORED, rel=0.03)
+    assert values["disconnection distance"][0] == pytest.approx(_expected(t_e=12e-6)["disconnection distance"],
+                                                                rel=0.03)
+    assert values["residual force"][0] > 0                               # still pulling at the end of the retract
+    assert detail["release"] == 1

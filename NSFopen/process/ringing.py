@@ -18,6 +18,16 @@ Values (positions are tip positions, delta = x - F/k, so they do not depend on t
   disconnection energy loss    (F(D)^2 - F(E)^2) / 2k: the energy lost between D and E
   zero-force / adhesion / disconnection height   -x at B*, D and E (piezo heights, as "height (contact)")
   ringing frequency, Q, amplitude, fit R^2       of the free ringing (a damped cosine)
+  release time                 t(E) - t(D): how long the neck held on after the pull-off
+  release                      0 snap (E within one ringing cycle of D: brittle, the tip jumps off and rings),
+                               1 gradual (a neck that thins and lets go later, with less force),
+                               2 still attached (the force is still below zero at the end of the data)
+  residual force               the pull still on the tip at the end of the retract (mean of its last tenth)
+
+A sticky, viscous contact (soft polymers) may not let go within the retract of a fast ramp: the force only creeps
+back towards zero. For periodic curves the search for the ringing goes on into the next period (tail_t, tail_force);
+if the force never comes back to zero the curve is "still attached" (StillAttached, with the values that do not need
+the ringing: residual force, the heights and neck height before the pull-off).
 
 The ringing is fitted as c + A exp(-(t - t1)/tau) cos(2 pi f (t - t1) + phi) from the first upward zero crossing
 after the pull-off to the end of the retract (and, for periodic curves such as WaveMode NMA, the free start of the
@@ -35,10 +45,20 @@ class RingingError(Exception):
     pass
 
 
+class StillAttached(RingingError):
+    """ The force never comes back to zero: no free ringing. values: those that do not need it. """
+
+    def __init__(self, message: str, values: dict):
+        super().__init__(message)
+        self.values = values
+
+
 VALUES = [("restored adhesion", "N"), ("pull-off neck height", "m"), ("disconnection distance", "m"),
           ("disconnection energy loss", "J"), ("zero-force height", "m"), ("adhesion height", "m"),
           ("disconnection height", "m"), ("ringing frequency", "Hz"), ("ringing Q", ""), ("ringing amplitude", "N"),
-          ("ringing fit R²", "")]
+          ("ringing fit R²", ""), ("release time", "s"), ("release", ""), ("residual force", "N")]
+RELEASES = {0: "snap", 1: "gradual", 2: "still attached"}
+RESIDUAL_SHARE = 0.1                   # the end of the retract that gives the residual force
 
 MIN_POINTS = 8                         # points of the ringing to fit
 MAX_Q = 2000.0                         # fitted Q above it: the ringing does not decay within the data
@@ -125,13 +145,16 @@ def fit_ringing(t: np.ndarray, y: np.ndarray, f0: float = 0.0, q: float = 0.0) -
 
 def analyze(t: np.ndarray, x: np.ndarray, force: np.ndarray, delta: np.ndarray, k: float,
             tail_t: Optional[np.ndarray] = None, tail_force: Optional[np.ndarray] = None,
-            f0: float = 0.0, q: float = 0.0, detail: Optional[dict] = None, pull_off: Optional[int] = None) -> dict:
+            f0: float = 0.0, q: float = 0.0, detail: Optional[dict] = None, pull_off: Optional[int] = None,
+            tail_x: Optional[np.ndarray] = None) -> dict:
     """ Ringing Mode values of a retract in time order (t in s, x piezo towards the sample in m, force in N with the
         baseline removed, delta = x - F/k). tail_t, tail_force: free ringing after the retract (e.g. the start of
         the next period of a periodic ramp, its time continuing the retract's). Returns {name: (value, unit)};
         detail (a dict) gets the times of D, E and B*, the ringing fit (start t1, offset, amplitude, frequency, tau,
         phase) and the fitted span, to draw them. pull_off: index of the adhesion minimum D (default: the minimum
-        of the retract; spectroscopy.first_dip keeps the ringing out of it). """
+        of the retract; spectroscopy.first_dip keeps the ringing out of it). tail_x: the piezo (or free wave)
+        position of the tail, for the disconnection height and distance if the tip lets go there. Raises
+        StillAttached if the force does not come back to zero. """
     t, x, force, delta = (np.asarray(a, float) for a in (t, x, force, delta))
     if t.size != force.size:
         raise RingingError("The curve has no time for every point.")
@@ -139,15 +162,36 @@ def analyze(t: np.ndarray, x: np.ndarray, force: np.ndarray, delta: np.ndarray, 
     f_adhesion = -float(force[d])
     if not f_adhesion > 0:
         raise RingingError("No adhesion (the retract never pulls on the tip).")
+    n_retract = t.size
+    tail = max(int(math.ceil(RESIDUAL_SHARE * (n_retract - d))), 1)
+    values = {"adhesion height": (-float(x[d]), "m"), "residual force": (-float(np.mean(force[-tail:])), "N")}
+    # the surface: the zero crossing of the force before the pull-off
+    before = np.nonzero((force[:d] >= 0) & (force[1:d + 1] < 0))[0]
+    if before.size:
+        b = int(before[-1]) + 1
+        frac_b = float(force[b - 1] / (force[b - 1] - force[b]))
+        x_b, delta_b = _interpolate(t, x, b, frac_b), _interpolate(t, delta, b, frac_b)
+        values["zero-force height"] = (-x_b, "m")
+        values["pull-off neck height"] = (float(delta_b - delta[d]), "m")
+        if detail is not None:
+            detail["t_zero"] = _interpolate(t, t, b, frac_b)
+    # the retract followed by the tail (the start of the next period of a periodic ramp)
+    if tail_t is not None and tail_force is not None and len(tail_t):
+        tf = np.asarray(tail_force, float)
+        tx = np.asarray(tail_x, float) if tail_x is not None else np.full(tf.size, math.nan)
+        t = np.concatenate([t, np.asarray(tail_t, float)])
+        force = np.concatenate([force, tf])
+        x = np.concatenate([x, tx])
+        delta = np.concatenate([delta, tx - tf / k])
     # the ringing: from the first upward zero crossing after the pull-off
     after = np.nonzero((force[d + 1:-1] < 0) & (force[d + 2:] >= 0))[0]
     if not after.size:
-        raise RingingError("The force does not come back to zero after the pull-off.")
+        held = float(t[-1] - t[d])
+        values.update({"release": (2, ""), "release time": (math.nan, "s")})
+        raise StillAttached(f"Still attached: the tip still pulls with {values['residual force'][0] * 1e9:.2g} nN at "
+                            f"the end, {held * 1e6:.3g} µs after the pull-off. No free ringing to fit.", values)
     start = d + 2 + int(after[0])
     rt, ry = t[start:], force[start:]
-    if tail_t is not None and tail_force is not None and len(tail_t):
-        rt = np.concatenate([rt, np.asarray(tail_t, float)])
-        ry = np.concatenate([ry, np.asarray(tail_force, float)])
     t1 = float(t[start])
     ring = fit_ringing(rt - t1, ry, f0, q)
 
@@ -171,24 +215,19 @@ def analyze(t: np.ndarray, x: np.ndarray, force: np.ndarray, delta: np.ndarray, 
         f_restored = min(f_restored, f_adhesion)
     else:
         delta_e = x_e + f_restored / k        # the tip position under the restored adhesion force
-    values = {"restored adhesion": (f_restored, "N"),
-              "disconnection energy loss": ((f_adhesion ** 2 - f_restored ** 2) / (2 * k), "J"),
-              "adhesion height": (-float(x[d]), "m"), "disconnection height": (-float(x_e), "m"),
-              "ringing frequency": (ring["frequency"], "Hz"), "ringing Q": (ring["Q"], ""),
-              "ringing amplitude": (ring["amplitude"], "N"), "ringing fit R²": (ring["R2"], "")}
-    # the surface: the zero crossing of the force before the pull-off
-    before = np.nonzero((force[:d] >= 0) & (force[1:d + 1] < 0))[0]
-    if before.size:
-        b = int(before[-1]) + 1
-        frac_b = float(force[b - 1] / (force[b - 1] - force[b]))
-        x_b, delta_b = _interpolate(t, x, b, frac_b), _interpolate(t, delta, b, frac_b)
-        values["zero-force height"] = (-x_b, "m")
-        values["pull-off neck height"] = (float(delta_b - delta[d]), "m")
+    release_time = float(t_e - t[d])
+    values.update({"restored adhesion": (f_restored, "N"),
+                   "disconnection energy loss": ((f_adhesion ** 2 - f_restored ** 2) / (2 * k), "J"),
+                   "disconnection height": (-float(x_e), "m"),
+                   "ringing frequency": (ring["frequency"], "Hz"), "ringing Q": (ring["Q"], ""),
+                   "ringing amplitude": (ring["amplitude"], "N"), "ringing fit R²": (ring["R2"], ""),
+                   "release time": (release_time, "s"),
+                   "release": (0 if release_time * ring["frequency"] < 1.0 else 1, "")})
+    if "zero-force height" in values:
         values["disconnection distance"] = (float(delta_b - delta_e), "m")
-        if detail is not None:
-            detail["t_zero"] = _interpolate(t, t, b, frac_b)
     if detail is not None:
         detail.update({"t_adhesion": float(t[d]), "t_disconnection": float(t_e), "t1": t1,
+                       "release": values["release"][0], "release_time": release_time,
                        "t_end": float(rt[-1]), "restored": f_restored, "adhesion": f_adhesion,
                        **{key: ring[key] for key in ("offset", "amplitude", "frequency", "tau", "phase")}})
     return values

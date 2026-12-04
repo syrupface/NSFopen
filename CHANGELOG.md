@@ -21,7 +21,10 @@
   disconnection height and the ringing frequency, Q, amplitude and fit R² for curves with a time channel. Frequency
   and Q are fitted per curve or fixed (`ringing_frequency`, `ringing_q`). `curve.ringing` holds the points and the
   fit (`ringing.ringing_model` draws it). For periodic curves (`SpecFile.period`, WaveMode NMA) the ringing at the
-  start of the next period is used too. `SegmentData.t`: the time of the points.
+  start of the next period is used too, also to find where the ringing starts (`tail_x`: its positions). Release
+  time, release (0 snap, 1 gradual, 2 still attached; `ringing.RELEASES`) and residual force; a curve that never
+  comes back to zero raises `ringing.StillAttached` with the values that do not need the ringing.
+  `SegmentData.t`: the time of the points.
 - Adhesion (minimum retract) and snap-in force: the minimum of the first attractive dip next to the contact
   (`first_dip`, `curve.pull_off`), not of the whole segment, so free ringing deeper than the pull-off is not taken
   for adhesion. Ordinary curves give the same values as before.

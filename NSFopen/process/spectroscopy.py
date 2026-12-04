@@ -948,19 +948,24 @@ class ForceAnalysis:
         if r is None or r.t is None:
             curve.ringing_error = "Ringing: the retract has no time channel."
             return
-        tail_t = tail_force = None
+        tail_t = tail_force = tail_x = None
         period = getattr(self.spec, "period", math.nan)
         if a is not None and a.t is not None and math.isfinite(period):
             # a periodic ramp (WaveMode NMA): the ringing goes on at the start of the next period, in the free part
             free = self._free_start(a) & (a.t + period > r.t[-1])
             measured = a.force + curve.approach_ringing if curve.approach_ringing is not None else a.force
             tail_t, tail_force = a.t[free] + period, measured[free]        # with the ringing that was taken out
+            tail_x = a.x[free]
         detail = {"tail_t": tail_t, "tail_force": tail_force}
         try:
             curve.values.update(ringing.analyze(r.t, r.x, r.force, r.delta, curve.spring_constant, tail_t,
                                                 tail_force, s.ringing_frequency, s.ringing_q, detail,
-                                                pull_off=curve.pull_off if curve.pull_off >= 0 else None))
+                                                pull_off=curve.pull_off if curve.pull_off >= 0 else None,
+                                                tail_x=tail_x))
             curve.ringing = detail
+        except ringing.StillAttached as e:
+            curve.values.update(e.values)        # the release, residual force and heights: no ringing values
+            curve.ringing_error = f"Ringing: {e}"
         except (ringing.RingingError, np.linalg.LinAlgError, ValueError) as e:
             curve.ringing_error = f"Ringing: {e}"
 
