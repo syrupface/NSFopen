@@ -9,7 +9,9 @@
   The curves are read in blocks of 1024 pixels.
 - **VEA (AFM-DMA)**: `NSFopen.process.vea`: sweep configuration, step detection, lock-in demodulation, calibration
   (drag, CleanDrive), Z delay, reference phase, storage and loss modulus and loss tangent with the contact geometry of
-  the static fit (`VEAAnalysis(force_analysis).analyze(n)`). `SpecFile.segment_attrs(name)`.
+  the static fit (`VEAAnalysis(force_analysis).analyze(n)`). `SpecFile.segment_attrs(name)`. `fit_model()`: the
+  sweep fitted with E*(w) = E0 (i w t0)^beta + i w mu (t0 = 1 s; power law, or with the viscous term), with the
+  crossover E' = E''; `measured_crossover()` reads it from the data.
 - **Fixed: .nhf spectroscopy force** (since 2.5.0): the deflection was read in N but labeled with the file's unit (V),
   so the force came out about 1e-8 too small. It is now read in V (as .nid files), so `ForceSettings.spring_constant`
   and `sensitivity` apply.

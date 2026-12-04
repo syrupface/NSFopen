@@ -27,6 +27,7 @@ import math
 from typing import Optional
 
 import numpy as np
+from scipy.optimize import minimize_scalar, nnls
 from scipy.signal import butter, filtfilt, savgol_filter
 
 from . import contact
@@ -175,6 +176,7 @@ class VEASettings:
     use_reference: bool = True              # phase of the Analyzer 2 Reference removed (needed for CleanDrive)
     lowpass: bool = False                   # Butterworth low-pass (2 f) of the raw data of every step
     smooth: bool = False                    # Savitzky-Golay of amplitude and phase over the frequencies
+    model: str = "power_viscous"            # fit of the sweep: none, power (law) or power_viscous (+ i w mu)
 
 
 @dataclasses.dataclass
@@ -211,6 +213,8 @@ class VEAResult:
     static: Optional[contact.FitResult] = None
     contact_delta: float = math.nan         # tip position of the contact, m
     error: str = ""
+    fit: Optional["ModelFit"] = None        # the model fitted to the sweep (VEASettings.model)
+    crossover: float = math.nan             # Hz where the measured tan(delta) crosses 1 (NaN: not in the sweep)
 
     def values(self, step: int) -> dict:
         """ Values of one frequency step: name -> (value, unit). """
@@ -218,6 +222,106 @@ class VEAResult:
                 "tan δ": (float(self.tangent[step]), ""), "indentation": (float(self.indentation[step]), "m"),
                 "indentation amplitude": (float(self.indentation_amplitude[step]), "m"),
                 "force amplitude": (float(self.force_amplitude[step]), "N"), "phase": (float(self.phase[step]), "°")}
+
+
+# ---------------------------------------------------------------- models of the sweep
+
+REFERENCE_TIME = 1.0                        # s: E0 is the modulus at w = 1/t0, as Ana2's power-law fit of force curves
+MODELS = [("none", "None"), ("power", "Power law"), ("power_viscous", "Power law + viscosity")]
+MODEL_VALUES = [("E0", "Pa"), ("fluidity β", ""), ("viscosity μ", "Pa·s"), ("crossover", "Hz"),
+                ("relaxation time", "s"), ("fit R²", "")]
+
+
+@dataclasses.dataclass
+class ModelFit:
+    """ E*(w) = E0 (i w t0)^beta [+ i w mu]: structural damping (power-law rheology, 0 = elastic solid, 1 = liquid)
+        and a Newtonian viscous term. t0 = REFERENCE_TIME. """
+    model: str
+    e0: float                               # Pa, |E*| of the power law at w = 1/t0
+    beta: float                             # fluidity
+    mu: float                               # Pa s (0 for the plain power law)
+    crossover: float                        # Hz where E' = E'' (NaN: none)
+    extrapolated: bool                      # the crossover lies outside the sweep
+    r2: float                               # of the complex modulus, relative to the data
+    f_min: float = math.nan
+    f_max: float = math.nan
+
+    def modulus(self, frequencies) -> np.ndarray:
+        w = 2.0 * np.pi * np.asarray(frequencies, float)
+        return self.e0 * (1j * w * REFERENCE_TIME) ** self.beta + 1j * w * self.mu
+
+    @property
+    def relaxation_time(self) -> float:
+        return 1.0 / (2.0 * math.pi * self.crossover) if self.crossover > 0 else math.nan
+
+    def values(self) -> dict:
+        return {"E0": (self.e0, "Pa"), "fluidity β": (self.beta, ""),
+                "viscosity μ": (self.mu if self.model == "power_viscous" else math.nan, "Pa·s"),
+                "crossover": (self.crossover, "Hz"), "relaxation time": (self.relaxation_time, "s"),
+                "fit R²": (self.r2, "")}
+
+
+def measured_crossover(frequencies: np.ndarray, tangent: np.ndarray) -> float:
+    """ Hz where tan(delta) crosses 1 between two measured frequencies (log interpolation); NaN if it does not. """
+    order = np.argsort(frequencies)
+    f, t = np.asarray(frequencies, float)[order], np.asarray(tangent, float)[order]
+    good = np.isfinite(t) & (f > 0)
+    f, t = f[good], t[good]
+    for i in range(len(f) - 1):
+        if (t[i] - 1.0) * (t[i + 1] - 1.0) <= 0 and t[i] != t[i + 1]:
+            a = (1.0 - t[i]) / (t[i + 1] - t[i])
+            return float(math.exp(math.log(f[i]) + a * (math.log(f[i + 1]) - math.log(f[i]))))
+    return math.nan
+
+
+def _crossover(e0: float, beta: float, mu: float) -> float:
+    """ Hz where E' = E'' of the model: E0 (w t0)^b cos(pi b/2) = E0 (w t0)^b sin(pi b/2) + w mu. """
+    c, s = math.cos(math.pi * beta / 2.0), math.sin(math.pi * beta / 2.0)
+    if c - s <= 0 or not mu > 0 or beta >= 1.0:       # liquid-like (beta >= 0.5) or no viscosity: no crossover
+        return math.nan
+    w = (e0 * REFERENCE_TIME ** beta * (c - s) / mu) ** (1.0 / (1.0 - beta))
+    return w / (2.0 * math.pi)
+
+
+def fit_model(frequencies: np.ndarray, modulus: np.ndarray, model: str = "power_viscous") -> ModelFit:
+    """ Fits E*(w) = E0 (i w t0)^beta [+ i w mu] to the complex moduli of a sweep, every point weighted by 1/|E*|
+        (equal relative errors). For a given beta the model is linear in E0 and mu (>= 0, non-negative least squares);
+        beta is searched in [0, 1]. """
+    f = np.asarray(frequencies, float)
+    e = np.asarray(modulus, complex)
+    good = np.isfinite(e) & (f > 0) & (np.abs(e) > 0)
+    f, e = f[good], e[good]
+    if f.size < 3:
+        raise VEAError("too few frequencies with a modulus to fit")
+    w = 2.0 * np.pi * f
+    weight = 1.0 / np.abs(e)
+    target = np.concatenate([(e.real * weight), (e.imag * weight)])
+    viscous = model == "power_viscous"
+
+    def solve(beta):
+        power = (1j * w * REFERENCE_TIME) ** beta * weight
+        columns = [np.concatenate([power.real, power.imag])]
+        if viscous:
+            columns.append(np.concatenate([np.zeros_like(w), w * weight]))
+        a = np.column_stack(columns)
+        scale = np.abs(a).max(axis=0)
+        scale[scale == 0] = 1.0
+        x, residual = nnls(a / scale, target)
+        return x / scale, residual
+
+    grid = np.linspace(0.0, 1.0, 101)
+    costs = [solve(b)[1] for b in grid]
+    i = int(np.argmin(costs))
+    best = minimize_scalar(lambda b: solve(b)[1], bounds=(grid[max(i - 1, 0)], grid[min(i + 1, 100)]),
+                           method="bounded", options={"xatol": 1e-5})
+    beta = float(best.x)
+    (e0, *rest), residual = solve(beta)
+    mu = float(rest[0]) if viscous else 0.0
+    total = float(np.sum((target - target.mean()) ** 2))
+    r2 = 1.0 - residual ** 2 / total if total > 0 else math.nan
+    crossover = _crossover(float(e0), beta, mu)
+    extrapolated = bool(math.isfinite(crossover) and not (f.min() <= crossover <= f.max()))
+    return ModelFit(model, float(e0), beta, mu, crossover, extrapolated, float(r2), float(f.min()), float(f.max()))
 
 
 # ---------------------------------------------------------------- the analysis
@@ -364,9 +468,16 @@ class VEAAnalysis:
             modulus = (1.0 - s.poisson ** 2) * reduced
             storage, loss = modulus.real, modulus.imag
             tangent = loss / storage
-        return VEAResult(n, self.segment, self.config, frequencies, storage, loss, tangent, depth,
-                         np.abs(d.indentation), k * np.abs(d.deflection), np.degrees(np.angle(response)), response,
-                         curve.fit, contact_delta)
+        result = VEAResult(n, self.segment, self.config, frequencies, storage, loss, tangent, depth,
+                           np.abs(d.indentation), k * np.abs(d.deflection), np.degrees(np.angle(response)), response,
+                           curve.fit, contact_delta)
+        result.crossover = measured_crossover(frequencies, tangent)
+        if self.settings.model != "none":
+            try:
+                result.fit = fit_model(frequencies, modulus, self.settings.model)
+            except VEAError:
+                result.fit = None
+        return result
 
     def transient(self, n: int, step: int) -> tuple:
         """ (time from the step start in s, force in N, indentation in m) of one frequency step of curve n, for a

@@ -149,3 +149,41 @@ def test_nhf_deflection_is_read_in_volt():
     assert spec.unit(spec.segments[0].name, "Deflection") == "V"
     curve = sp.ForceAnalysis(spec).curve(0, fit=False)
     assert 1e-11 < curve.values["max force"][0] < 1e-6                 # nN, not 1e-17 N
+
+
+def test_model_fit_and_crossover():
+    """ The power law with a viscous term fitted to a sweep, and the crossover E' = E''. """
+    f = np.geomspace(1, 1000, 20)
+    w = 2 * np.pi * f
+    data = 500 * (1j * w * vea.REFERENCE_TIME) ** 0.2 + 1j * w * 0.8
+    fit = vea.fit_model(f, data)
+    assert (fit.e0, fit.beta, fit.mu) == pytest.approx((500, 0.2, 0.8), rel=1e-4)
+    assert fit.r2 == pytest.approx(1.0) and not fit.extrapolated
+    assert vea.measured_crossover(f, data.imag / data.real) == pytest.approx(fit.crossover, rel=0.02)
+    np.testing.assert_allclose(fit.modulus([fit.crossover]).real, fit.modulus([fit.crossover]).imag, rtol=1e-9)
+    assert fit.relaxation_time == pytest.approx(1 / (2 * np.pi * fit.crossover))
+    # the plain power law: tan(delta) = tan(pi beta / 2) at every frequency, no crossover below beta 0.5
+    plain = vea.fit_model(f, 300 * (1j * w) ** 0.3, "power")
+    assert plain.beta == pytest.approx(0.3, abs=1e-4) and plain.mu == 0 and np.isnan(plain.crossover)
+    # a sweep that ends before the crossover: it is extrapolated
+    short = vea.fit_model(f[:8], data[:8])
+    assert short.extrapolated and short.crossover == pytest.approx(fit.crossover, rel=1e-3)
+    assert np.isnan(vea.measured_crossover(f[:8], (data.imag / data.real)[:8]))
+    with pytest.raises(vea.VEAError):
+        vea.fit_model(f[:2], data[:2])
+
+
+def test_kelvin_voigt_is_beta_zero_plus_viscosity():
+    """ A Kelvin-Voigt solid, E* = E0 + i w eta, is the model with beta = 0 and mu = eta. """
+    spec = _file("kv.nhf")
+    analysis = sp.ForceAnalysis(spec, sp.ForceSettings(model="hertz", shape="sphere", radius=R, poisson=NU,
+                                                       baseline="none"))
+    result = vea.VEAAnalysis(analysis).analyze(0)
+    reduced = 1 - NU ** 2
+    assert result.fit.beta == pytest.approx(0.0, abs=0.01)
+    assert result.fit.e0 == pytest.approx(reduced * E0, rel=0.03)
+    assert result.fit.mu == pytest.approx(reduced * ETA, rel=0.03)
+    assert result.fit.crossover == pytest.approx(E0 / ETA / (2 * np.pi), rel=0.04)     # 106 Hz, just above the sweep
+    assert result.fit.extrapolated
+    none = vea.VEAAnalysis(analysis, settings=vea.VEASettings(model="none")).analyze(0)
+    assert none.fit is None
