@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # coding: utf-8
-""" Fitting a force map with the contact models of NSFopen.process.spectroscopy and contact (NSFopen 2.4).
+""" Fitting a force map with the contact models of NSFopen.process.spectroscopy and contact (NSFopen 2.5 or newer).
 The same calculations as the Spectroscopy page of the Nanosurf Surface Analyzer, so a script and the app give the same
 numbers. Run it from this folder, next to spectroscopy.nid. The tip radius and Poisson ratio are assumptions: the
 modulus scales with them, so set them for your own sample. """

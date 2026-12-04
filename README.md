@@ -1,6 +1,11 @@
 # NSFopen
 Open and analyze Nanosurf NID and NHF files in Python: images, force spectroscopy and WaveMode NMA.
 
+## What's new in 2.5.1
+- **Fixed: the force of .nhf spectroscopy curves.** In 2.5.0 the deflection of .nhf force curves was converted to force
+  twice, so forces, moduli and maps came out about 1e-8 too small (.nid files were not affected). The deflection is now
+  read in V, like .nid files, so the spring constant and sensitivity of `ForceSettings` apply to .nhf files too.
+
 ## What's new in 2.5.0
 Compared to 2.4.1:
 - **Terrace analysis:** `process.terraces()` finds the terraces of a stepped surface and their common step height, with

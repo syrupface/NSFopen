@@ -10,6 +10,9 @@ build/
 dist/
 *.egg-info/
 
+# written when the examples run (and by the tests that run them)
+NSFopen/example/Force_Spectroscopy/spectroscopy_results.csv
+
 # local copies and backups
 _pre_rework_backup/
 
