@@ -97,3 +97,53 @@ def test_through_force_analysis():
                                       {"Z": "m", "Deflection": "m"}, spring_constant=K)
     curve = sp.ForceAnalysis(no_time, sp.ForceSettings(baseline="none", ringing=True)).curve(0, fit=False)
     assert "no time" in curve.ringing_error and "restored adhesion" not in curve.values
+
+
+def test_first_dip_is_the_pull_off():
+    """ The adhesion minimum is the first attractive dip after the contact, not a later ringing trough. """
+    t = np.arange(0, 30e-6, 1 / RATE)
+    contact = np.where(t < 3e-6, 10e-9 * (3e-6 - t) / 3e-6, 0.0)
+    dip = np.where((t >= 3e-6) & (t < 4e-6), -1.0e-9 * np.sin(np.pi * (t - 3e-6) / 1e-6), 0.0)
+    ring = np.where(t >= 4e-6, 2e-9 * np.sin(2 * np.pi * FREQ * (t - 4e-6)) * np.exp(-(t - 4e-6) / 40e-6), 0.0)
+    force = contact + dip + ring                       # the ringing (2 nN) is deeper than the pull-off (1 nN)
+    low = sp.first_dip(force, 10e-9)
+    assert 3e-6 <= t[low] < 4e-6 and force[low] == pytest.approx(-1e-9, rel=0.15)   # 3 samples in the dip
+    assert force.min() < force[low]                     # the plain minimum would be a ringing trough
+    # a sticky contact: a deep slow dip, small ringing after it; and noise at zero does not end the dip
+    sticky = np.where(t < 3e-6, 10e-9 * (3e-6 - t) / 3e-6, -20e-9 * np.sin(np.pi * np.clip(t - 3e-6, 0, 6e-6) / 12e-6))
+    sticky = np.where(t >= 9e-6, 0.5e-9 * np.sin(2 * np.pi * FREQ * (t - 9e-6)), sticky)
+    sticky[9] = 0.05e-9                                  # a flicker back above zero on the way down
+    assert sp.first_dip(sticky, 10e-9) == int(np.argmin(sticky))
+    assert sp.first_dip(np.array([3.0, 2.0, 1.0]), 3.0) == 2          # no attraction at all: the lowest point
+
+
+def test_ringing_taken_out_of_the_next_approach():
+    """ A periodic ramp: the ringing after the pull-off goes on into the approach of the next period (the same
+        curve, one period later). It is fitted on the retract and taken out of the approach up to the contact. """
+    period = 50e-6
+    t, x, force, _ = _retract(end=25e-6)
+    tau = Q / (math.pi * FREQ)
+    t_a = np.arange(0, 25e-6, 1 / RATE)                               # the approach of the period, time from 0
+    x_a = 100e-9 - SPEED * (25e-6 - t_a)                               # towards the sample
+    since = t_a + period - (25e-6 + 7.5e-6)                            # time since the release in the retract
+    ring = -F_RESTORED * np.exp(-since / tau) * np.cos(2 * np.pi * FREQ * since)
+    contact = np.clip((t_a - 20e-6) / 5e-6, 0, None) * 10e-9           # touches at 20 us
+    approach = contact + np.where(t_a < 20e-6, ring, 0.0)
+    # the retract lasts the rest of the period: its ringing goes on to 50 us
+    t_r = np.arange(0, period - 25e-6, 1 / RATE)
+    _, x_r, f_r, _ = _retract(end=t_r[-1] + 1 / RATE)
+    spec = sp.SpecFile.from_curves("periodic", {
+        "Approach": {"Z": [x_a], "Deflection": [approach / K], "Time": [t_a]},
+        "Retract": {"Z": [x_r], "Deflection": [f_r / K], "Time": [t_r + 25e-6]}},
+        {"Z": "m", "Deflection": "m", "Time": "s"}, spring_constant=K)
+    spec.period = period
+    settings = dict(baseline="offset", retract_baseline="approach", ringing=True)
+    plain = sp.ForceAnalysis(spec, sp.ForceSettings(**settings)).curve(0, fit=False)
+    clean = sp.ForceAnalysis(spec, sp.ForceSettings(approach_ringing=True, **settings)).curve(0, fit=False)
+    free = t_a < 19e-6
+    assert np.std(plain.approach.force[free]) > 0.2 * F_RESTORED * math.exp(-period / 2 / tau)
+    assert np.std(clean.approach.force[free]) < 0.15 * np.std(plain.approach.force[free])
+    np.testing.assert_allclose(clean.approach.force + clean.approach_ringing - plain.approach.force, 0,
+                               atol=0.02 * F_RESTORED)                  # only the ringing was taken out
+    assert clean.values["restored adhesion"][0] == pytest.approx(F_RESTORED, rel=0.05)
+    assert sp.rise_start(clean.approach.force) == pytest.approx(int(20e-6 * RATE), abs=1)

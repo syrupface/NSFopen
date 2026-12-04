@@ -100,6 +100,11 @@ def test_hertz_through_the_nma_chain(folder):
     assert curve.fit is not None and curve.fit.success
     assert curve.fit.modulus == pytest.approx(50e6, rel=0.05)
     assert curve.values["max force"][0] > 0                 # repulsive > 0
+    # the scanner stands still within a period: no heights from the curves; the pull-off distance is the tip's
+    assert not any(name in curve.values for name in sp.PIEZO_HEIGHTS)
+    assert "pull-off distance" in curve.values and not spec.x_is_piezo
+    thin = sp.ForceAnalysis(spec, sp.ForceSettings(model="hertz", thickness_mode="map")).curve(5)
+    assert "WaveMode NMA" in thin.error and thin.fit is None
     results = analysis.run(workers=1)
     modulus = results.map("E")
     assert modulus.shape == (3, 4) and np.nanmedian(modulus) == pytest.approx(50e6, rel=0.05)

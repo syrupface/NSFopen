@@ -130,11 +130,13 @@ class SpecFile:
         oriented or reordered: see ForceCurve). """
 
     _arrays = None
+    _read_units = {}                # .nhf: (segment, channel) -> unit the channel is read in
     snake = True                    # grid order: every other line backward (spectroscopy grids), or line by line
     orientation = None              # +1 / -1 if the file says which way x points (else found from the first curve)
     nma = None                      # WaveMode NMA: the reader's WaveModeNMA (curves cut from the wave periods)
     nma_scan = ""                   # 'Forward' or 'Backward' scan of an NMA image
     period = math.nan               # s: curves of a periodic ramp (WaveMode NMA) repeat after it, else NaN
+    x_is_piezo = True               # x is the scanner, so positions along it are heights (False: WaveMode NMA)
 
     def __init__(self, path, scan: str = "Forward"):
         self.path = pathlib.Path(path)
@@ -260,9 +262,22 @@ class SpecFile:
         if spec is None:
             raise SpecError(f"{self.path.name} holds no spectroscopy curves.")
         self._spec = spec
+        self._read_units = {}
         for name in spec.segments:
             channels = spec.channels(name)
             units = {ch: self._reader.units.get(("Spec", name, ch), "") for ch in channels}
+            for ch in channels:
+                # the deflection in V where the file has it (like .nid), so that the spring constant and sensitivity
+                # set for the analysis apply; else in what the file holds. The unit reported is the unit read.
+                if ch.lower().startswith("deflection"):
+                    try:
+                        known = spec[name][ch].channel.units()
+                    except Exception:
+                        continue
+                    for unit in ("V", "m", "N"):
+                        if unit in known:
+                            self._read_units[(name, ch)] = units[ch] = unit
+                            break
             self.segments.append(Segment(name, segment_kind(name), channels, units))
         self.n_curves = int(spec.n_points)
         self.spring_constant = float(spec.spring_constant or math.nan)
@@ -300,6 +315,7 @@ class SpecFile:
                 self.notes.append(f"No {scan} scan in the file: the {nma.scans[0]} scan is shown.")
             scan = nma.scans[0]
         self.nma, self.nma_scan, self.snake, self.orientation = nma, scan, False, -1.0   # free wave minimum = closest
+        self.x_is_piezo = False                 # the scanner stands still within a period: no heights in the curves
         self._nma_block = (0, 0, None)
         z, turn = nma.z_wave()
         self._nma_turn = int(turn)
@@ -366,6 +382,17 @@ class SpecFile:
                 return segment
         raise SpecError(f"No segment '{name}'.")
 
+    def segment_attrs(self, name: str) -> dict:
+        """ The attributes of a segment of an .nhf file (e.g. 'segment_configuration' of a VEA sweep); {} else. """
+        given = getattr(self, "_segment_attributes", None)       # files made from arrays (from_curves)
+        if given is not None:
+            return dict(given.get(name, {}))
+        spec = getattr(self, "_spec", None)
+        try:
+            return dict(spec.measurement.segments[name].attrs) if spec is not None else {}
+        except (AttributeError, KeyError):
+            return {}
+
     def cell(self, n: int) -> tuple:
         """ (row, col) of curve n in the grid (row 0 = first line). """
         return grid_cell(n, self.grid[0], self.snake)
@@ -400,13 +427,9 @@ class SpecFile:
         elif self.path.suffix.lower() == ".nid":
             values = np.asarray(self._reader.data["Spec"][segment][channel][n], dtype=float)
         else:
-            if channel.lower().startswith("deflection"):
-                try:
-                    values = np.asarray(self._spec.deflection(segment, n, "N"), dtype=float)
-                except Exception:
-                    values = np.asarray(self._spec[segment][channel][n], dtype=float)
-            else:
-                values = np.asarray(self._spec[segment][channel][n], dtype=float)
+            unit = self._read_units.get((segment, channel))
+            curves = self._spec[segment][channel]
+            values = np.asarray((curves.to(unit) if unit else curves)[n], dtype=float)
         if len(self._cache) > 4000:
             self._cache.clear()
         self._cache[key] = values
@@ -682,6 +705,7 @@ class ForceSettings:
     baseline_to: float = 40.0
     retract_baseline: str = "own"           # own: fitted on the retract too; approach: the approach baseline is used
     ringing: bool = False                   # Ringing Mode values from the free ringing after the pull-off
+    approach_ringing: bool = False          # periodic curves (NMA): the previous period's ringing taken out of the approach
     ringing_frequency: float = 0.0          # Hz of the free ringing; 0: fitted for every curve
     ringing_q: float = 0.0                  # its quality factor; 0: fitted for every curve
     model: str = "hertz"
@@ -736,6 +760,8 @@ class ForceCurve:
     error: str = ""
     ringing_error: str = ""
     ringing: Optional[dict] = None             # Ringing Mode: the points and the fitted ringing (ringing.analyze)
+    pull_off: int = -1                         # index of the adhesion minimum in the retract (first_dip)
+    approach_ringing: Optional[np.ndarray] = None   # N taken out of the approach (the previous period's ringing)
 
 
 def _to_force(y: np.ndarray, unit: str, k: float, sensitivity: float) -> np.ndarray:
@@ -853,13 +879,68 @@ class ForceAnalysis:
             except SpecError:
                 if approach is None:
                     raise
+        removed = None
+        if self.settings.approach_ringing and approach is not None and retract is not None:
+            approach, retract, removed = self._without_ringing(n, approach, retract, k)
         curve = ForceCurve(n, approach, retract, k)
-        _measure(curve)
+        curve.approach_ringing = removed
+        _measure(curve, onset=not self.spec.x_is_piezo)
         if self.settings.ringing:
             self._ringing(curve)
+        if not self.spec.x_is_piezo:
+            _drive_values(curve)
         if fit:
             self.fit(curve)
         return curve
+
+    def _with_baseline(self, data: SegmentData, raw: np.ndarray, k: float,
+                       baseline: Optional[Baseline] = None) -> SegmentData:
+        """ The segment with other raw forces: its baseline fitted again (or the one given). """
+        s = self.settings
+        if baseline is None:
+            x_far, span = float(data.x.min()), float(np.ptp(data.x))
+            region = (x_far + span * s.baseline_from / 100.0, x_far + span * s.baseline_to / 100.0)
+            baseline = fit_baseline(data.x, raw, s.baseline, region, None)
+        corrected = raw - baseline(data.x)
+        return SegmentData(data.x, corrected, raw, baseline, data.x - corrected / k, data.t)
+
+    def _without_ringing(self, n: int, approach: SegmentData, retract: SegmentData, k: float) -> tuple:
+        """ Periodic curves (WaveMode NMA): the free ringing after the pull-off goes on into the next period, so the
+            approach (the same pixel, one period later) carries it until the tip touches. The ringing is fitted on
+            the retract (ringing.analyze), followed to the approach, and taken out of it up to the contact (faded out
+            over one ringing cycle after it). The approach baseline is fitted again on the result (and the retract's,
+            if it uses the approach's). Returns (approach, retract, the force taken out) or the segments unchanged
+            if there is no ringing to fit. """
+        period = getattr(self.spec, "period", math.nan)
+        if approach.t is None or retract.t is None or not math.isfinite(period):
+            return approach, retract, None
+        scale = float(approach.force.max())
+        detail = {}
+        try:
+            free = self._free_start(approach)
+            ringing.analyze(retract.t, retract.x, retract.force, retract.delta, k, approach.t[free] + period,
+                            approach.force[free], self.settings.ringing_frequency, self.settings.ringing_q, detail,
+                            pull_off=first_dip(retract.force, scale))
+        except (ringing.RingingError, np.linalg.LinAlgError, ValueError):
+            return approach, retract, None
+        wave, _ = ringing.ringing_model(detail, approach.t + period)
+        ring = wave - detail["offset"]
+        # the contact on the approach without the ringing: the ringing stops when the tip touches
+        trial = self._with_baseline(approach, approach.raw - ring, k).force
+        t_contact = float(approach.t[rise_start(trial)])
+        cycle = 1.0 / detail["frequency"]
+        after = np.clip((approach.t - t_contact) / cycle, 0.0, 1.0)
+        removed = ring * 0.5 * (1.0 + np.cos(np.pi * after))          # 1 before the contact, 0 a cycle after it
+        new_approach = self._with_baseline(approach, approach.raw - removed, k)
+        if self.settings.retract_baseline == "approach":
+            retract = self._with_baseline(retract, retract.raw, k, new_approach.baseline)
+        return new_approach, retract, removed
+
+    def _free_start(self, a: SegmentData) -> np.ndarray:
+        """ The free start of the approach (in its baseline region, up to the first point outside it). """
+        span = float(a.x.max() - a.x.min())
+        free = a.x <= a.x.min() + span * self.settings.baseline_to / 100.0
+        return np.cumprod(free).astype(bool)
 
     def _ringing(self, curve: ForceCurve):
         """ Ringing Mode values (see ringing.py); the reason in curve.ringing_error if there are none. """
@@ -871,14 +952,14 @@ class ForceAnalysis:
         period = getattr(self.spec, "period", math.nan)
         if a is not None and a.t is not None and math.isfinite(period):
             # a periodic ramp (WaveMode NMA): the ringing goes on at the start of the next period, in the free part
-            span = float(a.x.max() - a.x.min())
-            free = (a.x <= a.x.min() + span * s.baseline_to / 100.0) & (a.t + period > r.t[-1])
-            free &= np.cumprod(free).astype(bool)           # only the first free stretch
-            tail_t, tail_force = a.t[free] + period, a.force[free]
+            free = self._free_start(a) & (a.t + period > r.t[-1])
+            measured = a.force + curve.approach_ringing if curve.approach_ringing is not None else a.force
+            tail_t, tail_force = a.t[free] + period, measured[free]        # with the ringing that was taken out
         detail = {"tail_t": tail_t, "tail_force": tail_force}
         try:
             curve.values.update(ringing.analyze(r.t, r.x, r.force, r.delta, curve.spring_constant, tail_t,
-                                                tail_force, s.ringing_frequency, s.ringing_q, detail))
+                                                tail_force, s.ringing_frequency, s.ringing_q, detail,
+                                                pull_off=curve.pull_off if curve.pull_off >= 0 else None))
             curve.ringing = detail
         except (ringing.RingingError, np.linalg.LinAlgError, ValueError) as e:
             curve.ringing_error = f"Ringing: {e}"
@@ -889,6 +970,10 @@ class ForceAnalysis:
         if s.thickness_mode != "off" and s.model not in contact.BOTTOM_MODELS:
             curve.error = (f"The bottom-effect correction is for Hertz, Sneddon and DMT, not "
                            f"{dict(contact.MODELS)[s.model]}: set the sample to thick.")
+            return
+        if s.thickness_mode == "map" and not self.spec.x_is_piezo:
+            curve.error = ("Thin from the height needs the height of every curve, which WaveMode NMA curves do not "
+                           "have (the scanner does not move within a period): use a fixed thickness.")
             return
         if s.thickness_mode == "map" and not math.isfinite(thickness):
             curve.error = "No contact point on the approach curve: the sample thickness is not known."
@@ -1085,6 +1170,9 @@ def _run_parallel(analysis: "ForceAnalysis", indices: list, workers: int, progre
     return rows
 
 
+MIN_FIT_POINTS = 10        # least points of an elastic fit window (contact range + as far back before it)
+
+
 def _contact_part(data: SegmentData, segment: str, contact_delta: float, max_force_percent: float) -> tuple:
     """ Approach points for an elastic fit: from before the contact (one contact-range back, so the contact point is
         free) up to the given share of the maximum force. """
@@ -1096,7 +1184,11 @@ def _contact_part(data: SegmentData, segment: str, contact_delta: float, max_for
     keep = force <= limit + 1e-30
     if math.isfinite(contact_delta):
         reach = float(delta.max() - contact_delta)
-        keep &= delta >= contact_delta - max(reach, 0.0)
+        near = keep & (delta >= contact_delta - max(reach, 0.0))
+        if near.sum() < MIN_FIT_POINTS and keep.any():     # a stiff contact sampled by few points (WaveMode NMA):
+            last = int(np.nonzero(keep)[0][-1])            # the points before it, enough for the fit
+            near = keep & (np.arange(keep.size) > last - MIN_FIT_POINTS)
+        keep = near
     return delta[keep], force[keep]
 
 
@@ -1122,7 +1214,69 @@ def _crossing(x: np.ndarray, y: np.ndarray, index: int) -> float:
     return float(x[index - 1] + min(max(t, 0.0), 1.0) * (x[index] - x[index - 1]))
 
 
-def _measure(curve: ForceCurve):
+DIP_END = 0.5            # an attractive dip ends when the force swings back above zero by this fraction of its depth
+DIP_MIN = 0.05           # ... and only once it is this deep (fraction of the max force): noise at zero does not end it
+
+
+PIEZO_HEIGHTS = ("contact point (piezo)", "height (contact)", "zero-force height", "adhesion height",
+                 "disconnection height")
+
+
+def _drive_values(curve: ForceCurve):
+    """ Curves whose x is not the scanner (WaveMode NMA: the free wave of the cantilever, the scanner stands still
+        within a period): positions along x are not heights of the sample, so they are left out, and the pull-off
+        distance is measured in tip position (contact to pull-off, the bending of the cantilever taken out). """
+    for name in PIEZO_HEIGHTS:
+        curve.values.pop(name, None)
+    r = curve.retract
+    curve.values.pop("pull-off distance", None)
+    if r is not None and curve.pull_off >= 0 and math.isfinite(curve.contact_delta):
+        curve.values["pull-off distance"] = (float(curve.contact_delta - r.delta[curve.pull_off]), "m")
+
+
+def first_dip(force: np.ndarray, scale: float) -> int:
+    """ Index of the minimum of the first attractive dip of force, a curve that starts in the repulsive contact (the
+        retract in time order, or the approach backwards from its maximum). The dip ends when the force swings back
+        above zero by more than DIP_END of its depth: free ringing after a clean pull-off (WaveMode NMA, the ringing
+        of the previous period) is not taken for adhesion. A sticky contact that lets go slowly rings far less than
+        its adhesion, so its dip is the whole adhesion. scale: the max force, for the least depth that counts. """
+    force = np.asarray(force, float)
+    if force.size == 0:
+        return 0
+    negative = np.nonzero(force < 0)[0]
+    if not negative.size:
+        return int(np.argmin(force))
+    low, i, n = int(negative[0]), int(negative[0]), force.size
+    least = DIP_MIN * scale if math.isfinite(scale) and scale > 0 else 0.0
+    while i < n:
+        if force[i] < force[low]:
+            low = i
+        if force[i] >= 0:                         # back above zero: how far up does this swing go?
+            j = i
+            while j < n and force[j] >= 0:
+                j += 1
+            depth = -float(force[low])
+            if depth >= least and float(force[i:j].max()) > DIP_END * depth:
+                break
+            i = j
+            continue
+        i += 1
+    return low
+
+
+def rise_start(force: np.ndarray) -> int:
+    """ Index where the steep rise to the maximum starts: from where the force passes 20 % of the maximum back to
+        the low point before it. Unlike the last zero crossing it is not moved forward by a slow drift above zero
+        before the contact (periodic curves such as WaveMode NMA). """
+    force = np.asarray(force, float)
+    top = int(np.argmax(force))
+    j = int(np.argmax(force[:top + 1] >= 0.2 * force[top]))
+    while j > 0 and force[j - 1] < force[j]:          # strictly lower: a flat baseline stops it at its last point
+        j -= 1
+    return j
+
+
+def _measure(curve: ForceCurve, onset: bool = False):
     """ Values of a curve that need no model. """
     values = curve.values
     a, r = curve.approach, curve.retract
@@ -1130,19 +1284,27 @@ def _measure(curve: ForceCurve):
         top = int(np.argmax(a.force))
         values["max force"] = (float(a.force[top]), "N")
         below = np.nonzero(a.force[:top + 1] <= 0)[0]
-        if below.size and below[-1] < top:
+        if onset:                                      # the start of the steep rise (see rise_start)
+            j = rise_start(a.force)
+            if 0 < j < top:
+                curve.contact_x, curve.contact_delta = float(a.x[j]), float(a.delta[j])
+        elif below.size and below[-1] < top:
             i = int(below[-1]) + 1
             curve.contact_x = _crossing(a.x, a.force, i)
             curve.contact_delta = _crossing(a.delta, a.force, i)
+        if math.isfinite(curve.contact_x):
             values["contact point (piezo)"] = (curve.contact_x, "m")
             values["height (contact)"] = (-curve.contact_x, "m")
             values["max indentation"] = (float(a.delta[top] - curve.contact_delta), "m")
-        values["snap-in force"] = (max(-float(a.force[:top + 1].min()), 0.0), "N")
+        snap = top - first_dip(a.force[top::-1], float(a.force[top]))   # the last dip before the contact
+        values["snap-in force"] = (max(-float(a.force[snap]), 0.0), "N")
         upper = a.force >= 0.5 * a.force[top]
         if upper.sum() >= 3:
             values["slope (top half)"] = (float(np.polyfit(a.x[upper], a.force[upper], 1)[0]), "N/m")
     if r is not None:
-        low = int(np.argmin(r.force))
+        scale = float(a.force.max()) if a is not None else float(r.force.max())
+        low = first_dip(r.force, scale)
+        curve.pull_off = low
         values["adhesion (minimum retract)"] = (max(-float(r.force[low]), 0.0), "N")
         if math.isfinite(curve.contact_x):
             values["pull-off distance"] = (float(curve.contact_x - r.x[low]), "m")    # piezo retraction past contact
@@ -1200,7 +1362,7 @@ def substrate_height(analysis: "ForceAnalysis", indices) -> float:
             curve = analysis.curve(int(n), fit=False)
         except SpecError:
             continue
-        if math.isfinite(curve.contact_x):
+        if math.isfinite(curve.contact_x) and analysis.spec.x_is_piezo:
             heights.append(-curve.contact_x)
     return float(np.median(heights)) if heights else math.nan
 

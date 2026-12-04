@@ -125,16 +125,17 @@ def fit_ringing(t: np.ndarray, y: np.ndarray, f0: float = 0.0, q: float = 0.0) -
 
 def analyze(t: np.ndarray, x: np.ndarray, force: np.ndarray, delta: np.ndarray, k: float,
             tail_t: Optional[np.ndarray] = None, tail_force: Optional[np.ndarray] = None,
-            f0: float = 0.0, q: float = 0.0, detail: Optional[dict] = None) -> dict:
+            f0: float = 0.0, q: float = 0.0, detail: Optional[dict] = None, pull_off: Optional[int] = None) -> dict:
     """ Ringing Mode values of a retract in time order (t in s, x piezo towards the sample in m, force in N with the
         baseline removed, delta = x - F/k). tail_t, tail_force: free ringing after the retract (e.g. the start of
         the next period of a periodic ramp, its time continuing the retract's). Returns {name: (value, unit)};
         detail (a dict) gets the times of D, E and B*, the ringing fit (start t1, offset, amplitude, frequency, tau,
-        phase) and the fitted span, to draw them. """
+        phase) and the fitted span, to draw them. pull_off: index of the adhesion minimum D (default: the minimum
+        of the retract; spectroscopy.first_dip keeps the ringing out of it). """
     t, x, force, delta = (np.asarray(a, float) for a in (t, x, force, delta))
     if t.size != force.size:
         raise RingingError("The curve has no time for every point.")
-    d = int(np.argmin(force))
+    d = int(np.argmin(force)) if pull_off is None else int(pull_off)
     f_adhesion = -float(force[d])
     if not f_adhesion > 0:
         raise RingingError("No adhesion (the retract never pulls on the tip).")

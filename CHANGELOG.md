@@ -7,6 +7,12 @@
   Y is *Deflection (interaction)* in V (also *NMA deflection* and *Time*). `SpecFile(path, scan="Backward")` for the
   backward lines. `is_nma_file(path)`; `nhf_spectroscopy_measurements` and `is_spectroscopy_file` include NMA images.
   The curves are read in blocks of 1024 pixels.
+- **VEA (AFM-DMA)**: `NSFopen.process.vea`: sweep configuration, step detection, lock-in demodulation, calibration
+  (drag, CleanDrive), Z delay, reference phase, storage and loss modulus and loss tangent with the contact geometry of
+  the static fit (`VEAAnalysis(force_analysis).analyze(n)`). `SpecFile.segment_attrs(name)`.
+- **Fixed: .nhf spectroscopy force** (since 2.5.0): the deflection was read in N but labeled with the file's unit (V),
+  so the force came out about 1e-8 too small. It is now read in V (as .nid files), so `ForceSettings.spring_constant`
+  and `sensitivity` apply.
 - `ForceSettings.retract_baseline`: "own" (default) or "approach" (the retract uses the approach baseline).
 - **Ringing Mode** (`NSFopen.process.ringing`, Dokukin and Sokolov 2017): `ForceSettings(ringing=True)` adds restored
   adhesion, pull-off neck height, disconnection distance, disconnection energy loss, zero-force / adhesion /
@@ -14,6 +20,16 @@
   and Q are fitted per curve or fixed (`ringing_frequency`, `ringing_q`). `curve.ringing` holds the points and the
   fit (`ringing.ringing_model` draws it). For periodic curves (`SpecFile.period`, WaveMode NMA) the ringing at the
   start of the next period is used too. `SegmentData.t`: the time of the points.
+- Adhesion (minimum retract) and snap-in force: the minimum of the first attractive dip next to the contact
+  (`first_dip`, `curve.pull_off`), not of the whole segment, so free ringing deeper than the pull-off is not taken
+  for adhesion. Ordinary curves give the same values as before.
+- `SpecFile.x_is_piezo` (False for WaveMode NMA): the values that are positions along x (contact point (piezo),
+  height (contact), the Ringing Mode heights) are left out, the pull-off distance is measured in tip position, and
+  the thickness from the height is refused.
+- `ForceSettings.approach_ringing`: for periodic curves (`SpecFile.period`), the ringing of the previous period is
+  fitted on the retract and taken out of the approach up to the contact (`curve.approach_ringing` holds what was
+  taken out); the approach baseline is fitted afterwards. `rise_start(force)`: the start of the steep rise, the contact
+  point of curves whose x is not the scanner. Elastic fit windows have at least `MIN_FIT_POINTS` (10) points.
 - Grids measured line by line: `SpecFile.snake` (False for NMA images, from the file for .nhf grids), `spec.cell(n)`,
   `spec.index(row, col)`; `grid_cell`, `grid_index`, `to_map` and `MapView` take `snake`.
 - `SpecFile.orientation`: a file can say which way Z points (NMA: towards the sample when the free wave falls).
